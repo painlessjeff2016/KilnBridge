@@ -1,0 +1,11 @@
+{
+  "printer_url": "http://AD5X-IP",
+  "automatic_tool_mapping": true,
+  "extended_tool_mapping": true,
+  "strict_colour_matching": true,
+  "optimize_post_purge_travel": false,
+  "allow_manual_spool_swaps": false,
+  "on_mismatch": "error",
+  "if_offline": "error",
+  "timeout": 5
+}
