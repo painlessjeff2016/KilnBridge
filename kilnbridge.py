@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""KilnBridge 0.1.0 — AD5X / KilnOS standalone G-code post-processor.
+"""KilnBridge 0.1.1 — AD5X / KilnOS standalone G-code post-processor.
 Based on djvalic/kiln-orca commit 6874f5467df4f7822720bdfdc0cc23bacf2f19cc
 and the local extended mapping, travel and manual swap beta. GPL-3.0.
 No Orca plugin API. Hardware validation is still required.
@@ -294,14 +294,67 @@ def _plain_metadata(lines, key):
     vals = [line.split('=',1)[1].strip() for line in lines if line.startswith('; '+key+' =')]
     return vals[-1] if vals else ''
 
-def optimize_post_purge_travel(lines):
+# Recognize Orca's eager full-circle helical lift without altering the arc.
+# Klipper uses relative I/J offsets in the XY plane. No arbitrary arcs,
+# radius commands, multiple turns, or unknown coordinate modes are inferred.
+_HELIX = re.compile(r'G[23](?:\s+[ZIJPF]'+_NUMBER+r')+', re.I)
+_HELIX_PARAM = re.compile(r'([ZIJPF])('+_NUMBER+r')', re.I)
+# Known position-preserving commands in this profile. The standard timelapse
+# macro either captures in place or restores its saved position after parking.
+_LIFT_PASS = re.compile(r'(?:G17|G92\s+E'+_NUMBER+r'|M400|TIMELAPSE_TAKE_FRAME|SET_PRINT_STATS_INFO\s+CURRENT_LAYER=\d+)', re.I)
+
+
+def _lift_endpoint(code, executable, k, plane):
+    p = k-1
+    while p >= 0 and _PASS.fullmatch(code[executable[p]]):
+        p -= 1
+    if p < 0:
+        return None
+    cmd = code[executable[p]]
+    mv = _move(cmd)
+    if mv is not None and 'Z' in mv and 'E' not in mv:
+        point = {a: mv[a] for a in 'XYZ' if a in mv}
+    elif plane == 'G17' and _HELIX.fullmatch(cmd):
+        params = _HELIX_PARAM.findall(cmd)
+        arc = {a.upper(): float(v) for a, v in params}
+        if (len(arc) != len(params) or not {'Z','I','J','F'} <= arc.keys()
+                or arc.get('P',1) != 1 or not (arc['I'] or arc['J'])
+                or not 0 < arc['F'] <= 30000):
+            return None
+        point = {'Z': arc['Z']}
+    else:
+        return None
+    # For omitted axes, recover the most recent explicit absolute coordinates
+    # from a bounded local sequence. Never cross unknown motion, another tool
+    # change, or a change of coordinate mode. The arc itself stays untouched.
+    for j in range(p-1, max(-1,p-65), -1):
+        if len(point) == 3:
+            break
+        prev = code[executable[j]]
+        if _PASS.fullmatch(prev) or _LIFT_PASS.fullmatch(prev):
+            continue
+        move = _move(prev)
+        if move is None:
+            return None
+        for a in 'XY':
+            if a in move and a not in point:
+                point[a] = move[a]
+    return point if len(point) == 3 else None
+
+
+def optimize_post_purge_travel(lines, diagnostics=None):
     """Return (lines, count). Only optimize verified absolute mode-2 changes.
 
     Explicitly establish clearance at the purge-box exit, even if an IFS
     implementation restores Z early. The following XY has its own feedrate
     and its own explicit Z before the next extrusion. No extrusion edited.
     """
+    def note(message):
+        if diagnostics is not None:
+            diagnostics.append(message)
+
     if any(line.startswith(_TRAVEL_MARK) for line in lines):
+        note("already optimized")
         return lines, 0
     profile = _plain_metadata(lines, 'change_filament_gcode')
     if (_plain_metadata(lines, 'printer_model') != 'Flashforge AD5X'
@@ -311,18 +364,23 @@ def optimize_post_purge_travel(lines):
             or _plain_metadata(lines, 'printable_height') != '220'
             or 'G1 X{((x_after_toolchange + 22) % 264) - 22} Y{242 - ((242 - y_after_toolchange) % 264)} F18000' not in profile
             or r'\nG1 Z{z_after_toolchange}' not in profile):
+        note('unsupported printer/profile or print sequence')
         return lines, 0
     code = [_code(l) for l in lines]
     # This proof assumes the profile's normal XYZ frame. Do not optimize
     # files with explicit frame changes or homing in their executable body.
-    if any(re.match(r'^(?:G(?:28|5[4-9]|9[3-9])\b|SET_GCODE_OFFSET\b|SET_KINEMATIC_POSITION\b|RESTORE_GCODE_STATE\b)', c, re.I)
+    if any(re.match(r'^(?:G(?:28|5[4-9]|9[3-9]|90\.1|91\.1)\b|SET_GCODE_OFFSET\b|SET_KINEMATIC_POSITION\b|RESTORE_GCODE_STATE\b)', c, re.I)
            or (re.match(r'^G92\b', c, re.I) and not re.fullmatch(r'G92\s+E'+_NUMBER, c, re.I))
            for c in code):
+        note('unsupported coordinate-frame command')
         return lines, 0
     executable = [i for i,c in enumerate(code) if c]
     absolute = metric = relative_e = False
     mode = None
     previous_tool = None
+    plane = None
+    layer = None
+    total = 0
     changes = {}
     for k,i in enumerate(executable):
         c = code[i]
@@ -332,21 +390,27 @@ def optimize_post_purge_travel(lines):
         elif c == 'G20': metric = False
         elif c == 'M83': relative_e = True
         elif c == 'M82': relative_e = False
+        elif c in ('G17','G18','G19'): plane = c
+        lm = re.fullmatch(r'SET_PRINT_STATS_INFO\s+CURRENT_LAYER=(\d+)', c)
+        if lm: layer = int(lm.group(1))
         m = _MODE.fullmatch(c)
         if m: mode = int(m.group(1))
         if not re.fullmatch(r'T[0-3]',c):
             continue
         old = previous_tool
         previous_tool = c
-        if old is None or old == c or not (absolute and metric and relative_e and mode == 2):
+        if old is None or old == c:
             continue
-        # Require a fully specified prior XYZ (Orca's last Z-hop move).
-        p = k-1
-        while p >= 0 and _PASS.fullmatch(code[executable[p]]): p -= 1
-        if p < 0: continue
-        before = _move(code[executable[p]])
-        if not before or not {'X','Y','Z'} <= before.keys() or 'E' in before: continue
-        if k+1 >= len(executable) or code[executable[k+1]] != '_GOTO_TRASH': continue
+        total += 1
+        def skip(reason):
+            note(f'line {i+1}, layer {layer if layer is not None else "?"}, {old}->{c}: {reason}')
+        if not (absolute and metric and relative_e and mode == 2):
+            skip('not absolute metric relative-E mode 2'); continue
+        before = _lift_endpoint(code, executable, k, plane)
+        if before is None:
+            skip('unsupported or unknown pre-swap lift endpoint'); continue
+        if k+1 >= len(executable) or code[executable[k+1]] != '_GOTO_TRASH':
+            skip('missing immediate purge-box move'); continue
         # The entire purge must contain only known macros and E-only moves.
         # Track the final wipe, FLUSH_END and sensor restore explicitly.
         q = k+1
@@ -360,37 +424,50 @@ def optimize_post_purge_travel(lines):
             if not (_PURGE_PASS.fullmatch(cmd) or (mv and 'E' in mv and set(mv) <= {'E','F'})):
                 break
             q += 1
-        if q >= len(executable) or code[executable[q]] != '_ENABLE_SENSOR' or not wipe: continue
-        if not any(l.strip() == '; FLUSH_END' for l in lines[i:executable[q]]): continue
+        if q >= len(executable) or code[executable[q]] != '_ENABLE_SENSOR' or not wipe:
+            skip('unrecognized purge or missing final wipe'); continue
+        if not any(l.strip() == '; FLUSH_END' for l in lines[i:executable[q]]):
+            skip('missing FLUSH_END'); continue
         q += 1
-        if q >= len(executable) or not re.fullmatch(r'SET_FAN_SPEED FAN=fanM106 SPEED='+_NUMBER, code[executable[q]]): continue
+        if q >= len(executable) or not re.fullmatch(r'SET_FAN_SPEED FAN=fanM106 SPEED='+_NUMBER, code[executable[q]]):
+            skip('missing post-purge fan command'); continue
         q += 1
-        if q+1 >= len(executable): continue
+        if q+1 >= len(executable):
+            skip('missing return pair'); continue
         rxy,rz = executable[q:q+2]
         xy,z = _move(code[rxy]),_move(code[rz])
-        if not xy or set(xy) != {'X','Y','F'} or xy['F'] != 18000 or not z or set(z) != {'Z'}: continue
-        if max(abs(xy[a]-before[a]) for a in ('X','Y')) > .002: continue
+        if not xy or set(xy) != {'X','Y','F'} or xy['F'] != 18000 or not z or set(z) != {'Z'}:
+            skip('unrecognized return pair'); continue
+        if max(abs(xy[a]-before[a]) for a in ('X','Y')) > .002:
+            skip('return XY does not match lift endpoint'); continue
         # Subsequent commands: allow only known non-motion commands until
         # a full absolute XY move with explicit F, then an explicit Z.
         q += 2
         while q < len(executable) and _PASS.fullmatch(code[executable[q]]): q += 1
-        if q >= len(executable): continue
+        if q >= len(executable):
+            skip('missing destination'); continue
         dest = _move(code[executable[q]])
-        if not dest or set(dest) != {'X','Y','F'} or not 0 < dest['F'] <= 30000: continue
+        if not dest or set(dest) != {'X','Y','F'} or not 0 < dest['F'] <= 30000:
+            skip('destination lacks full XY and feedrate'); continue
         q += 1
         while q < len(executable) and _PASS.fullmatch(code[executable[q]]): q += 1
-        if q >= len(executable): continue
+        if q >= len(executable):
+            skip('missing destination Z'); continue
         dz = _move(code[executable[q]])
-        if not dz or not {'Z'} <= dz.keys() or not set(dz) <= {'Z','F'} or dz['Z'] != z['Z']: continue
+        if not dz or not {'Z'} <= dz.keys() or not set(dz) <= {'Z','F'} or dz['Z'] != z['Z']:
+            skip('destination Z does not match original lowering'); continue
         # Limit to normal bed coordinates, with headroom for a 5 mm lift.
-        if not all(0 <= point[a] <= 220 for point in (before, dest) for a in ('X','Y')): continue
-        if not 0 <= z['Z'] <= before['Z'] <= 210: continue
+        if not all(0 <= point[a] <= 220 for point in (before, dest) for a in ('X','Y')):
+            skip('XY outside supported bed bounds'); continue
+        if not 0 <= z['Z'] <= before['Z'] <= 210:
+            skip('insufficient verified Z clearance'); continue
         # In a by-layer print, the existing Z-hop height is at or above
         # the printed layer. Lift 5 mm more at the box exit, not over the part.
         clearance = round(before['Z']+5, 5)
         newline = '\r\n' if lines[rxy].endswith('\r\n') else '\n'
         changes[rxy] = f'{_TRAVEL_MARK}skipped return to previous XY; lift at box exit{newline}G1 Z{clearance:g} F800{newline}'
         changes[rz] = f'{_TRAVEL_MARK}defer lowering Z until next explicit XY destination{newline}'
+    note(f'tool changes detected: {total}; optimized {len(changes)//2}; skipped {total-len(changes)//2}')
     if not changes: return lines, 0
     out = [part for i,line in enumerate(lines)
            if not re.match(r'^;\s*MD5\s*:',line,re.I)
@@ -490,16 +567,19 @@ def process(path, cfg, ctx=None, query=None):
     if problems and cfg['on_mismatch'] == 'error':
         return False, "IFS slots don't match the file: " + '; '.join(problems)
     optimized = 0
+    diagnostics = []
     if cfg.get('optimize_post_purge_travel') is True:
         # Shared or incomplete mappings cannot guarantee a real lane swap.
         if not problems and len(picks) == len(tools) and len({picks[t][0] for t in tools}) == len(tools):
-            lines, optimized = optimize_post_purge_travel(lines)
+            lines, optimized = optimize_post_purge_travel(lines, diagnostics)
+        else:
+            diagnostics.append('travel skipped: incomplete or shared lane mapping')
     block = [f'{MARK} start (tool map from {url})\n'] + out + [f'{MARK} end\n']
     at = 1 if lines and lines[0].startswith(';') else 0
     lines[at:at] = block
     atomic_write(path, lines)
     maps = ', '.join(f'T{t}->T{renumber[t]}->slot {picks[t][0]}' if extended else f'T{t}->slot {picks[t][0]}' for t in tools if t in picks and picks[t][1] != 3) or 'no tool mapped'
-    return True, maps + (('; ' + '; '.join(problems)) if problems else '') + (f"; optimized {optimized} post-purge returns" if cfg.get("optimize_post_purge_travel") is True else "")
+    return True, maps + (('; ' + '; '.join(problems)) if problems else '') + (f"; optimized {optimized} post-purge returns" + ''.join('\n'+d for d in diagnostics) if cfg.get("optimize_post_purge_travel") is True else "")
 
 
 LAYER = re.compile(r"^\s*SET_PRINT_STATS_INFO\b.*\bCURRENT_LAYER=(\d+)\b", re.I)
@@ -701,7 +781,8 @@ def compile_manual_swap(lines, initial=None):
 
 
 # Standalone interface. Work on a private copy; publish only after success.
-BRIDGE_MARK = '; kilnbridge v0.1.0'
+BRIDGE_MARK = '; kilnbridge v0.1.1'
+BRIDGE_PREFIX = '; kilnbridge v'
 CONFIG_PATH = Path.home() / '.config/kilnbridge/config.json'
 
 
@@ -750,7 +831,7 @@ def require_macros(url, timeout):
 
 def transform(lines, cfg, snapshot=printer_snapshot, macro_check=require_macros):
     cfg = dict(DEFAULTS, **cfg)
-    if any(l.startswith(BRIDGE_MARK) for l in lines):
+    if any(l.startswith(BRIDGE_PREFIX) for l in lines):
         raise ValueError('already processed by KilnBridge; export fresh G-code')
     if any(l.startswith(BETA_MARK) or l.startswith(_TRAVEL_MARK) or l.startswith(MARK+': original T') for l in lines):
         raise ValueError('already transformed by earlier tools; use a fresh export')

@@ -1,4 +1,4 @@
-# KilnBridge 0.1.0
+# KilnBridge 0.1.1
 
 Standalone Python 3 post-processing for OrcaSlicer, FlashForge AD5X / KilnOS RC4. Based on [djvalic/kiln-orca](https://github.com/djvalic/kiln-orca/tree/6874f5467df4f7822720bdfdc0cc23bacf2f19cc) and the earlier local extensions. GPL-3.0. No embedded Orca API or third-party Python dependencies.
 
@@ -19,7 +19,7 @@ Replace AD5X-IP with the current Moonraker-accessible printer host (including po
 * `automatic_tool_mapping`: true by default; false disables transformation (and rejects unsupported tools).
 * `extended_tool_mapping`: true; compact logical tools when more than four project entries but at most four used on the plate.
 * `strict_colour_matching`: true; requires exact material names and RGB values and distinct selected lanes. Set false for earlier nearest-colour matching behavior on ordinary plates (extended mappings still require exact colours). Check the intended spools before printing.
-* `optimize_post_purge_travel`: false by default; opt in after validating a small supervised print. Only recognized mode-2 adaptive purge patterns qualify.
+* `optimize_post_purge_travel`: false by default; opt in after validating a small supervised print. Only recognized mode-2 adaptive purge patterns qualify. Supports linear XYZ, vertical/partial-axis lifts, linearized spiral lifts, and Orca-style single-turn XY-plane G2/G3 helical lifts with omitted XY. Arc commands are preserved. Skips unknown endpoints and unverified destination moves; the processing report includes skip reasons and counts. Assumes standard position-restoring timelapse behavior.
 * `allow_manual_spool_swaps`: false by default. Experimental only: requires existing `manual_swap_beta.cfg`, identity tool mapping, four exact initial PLA spool matches, no ambiguous colours, and fixed mapping mode. Auto-refill must be off or set to exact. Spoolman updates are manual. Travel optimization is deliberately skipped for compiled manual-swap jobs.
 * `on_mismatch`: error by default; keep permits upstream fallback in non-strict ordinary mode.
 * `if_offline`: error by default; skip leaves ordinary untransformed files unchanged on connection failure (can select wrong spools; not recommended).
@@ -42,3 +42,7 @@ Install the included macro config only while idle, if not already installed, by 
 ## Offline validation
 
 `python3 test_kilnbridge.py` (requires the three original G-code fixtures listed in test_kilnbridge.py alongside; private fixtures are not distributed in this repository). 12 tests passed with mocked Moonraker snapshots, including T2/T4 mapping, all 18 eligible post-purge returns in the compacted Santa fixture (old map header removed for that test), the cube's one planned swap and compiled pause, and failure paths. Actual printer communication, Orca execution, and hardware movement remain to be validated. Stale original MD5 header removed from transformed files.
+
+## 0.1.1 validation
+
+Run `python3 -m unittest test_travel -v` for 20 self-contained tests. The 12 original fixture-based tests also pass locally; they are skipped if the private fixtures are absent. Offline checks on the Leone file (1/1) and Lego Santa file (18/18) preserve every original arc and extrusion command. Physical validation of the new lift patterns remains required. Re-export fresh G-code; do not reprocess a v0.1.0 or v0.1.1 output.

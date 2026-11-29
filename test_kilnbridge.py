@@ -17,6 +17,7 @@ def mock(colors, **opts):
     st.update(opts)
     return lambda url,timeout:(slots,set(slots),st)
 CFG={'printer_url':'http://mock'}
+@unittest.skipUnless(all(p.is_file() for p in (CUBE, EXT, SANTA)), "private integration fixtures not available")
 class BridgeTests(unittest.TestCase):
     def test_extended(self):
         src=read(EXT); out,msg=k.transform(src,CFG,mock(['C12E1F','000000']))
