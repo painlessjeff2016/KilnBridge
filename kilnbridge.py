@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""KilnBridge 0.1.1 — AD5X / KilnOS standalone G-code post-processor.
+"""KilnBridge 0.1.2 — AD5X / KilnOS standalone G-code post-processor.
 Based on djvalic/kiln-orca commit 6874f5467df4f7822720bdfdc0cc23bacf2f19cc
 and the local extended mapping, travel and manual swap beta. GPL-3.0.
 No Orca plugin API. Hardware validation is still required.
@@ -253,8 +253,15 @@ def compact(lines, tools, count):
         elif key in PAIR_VECTOR:
             if len(parts) == 2*count:
                 value = sep.join(parts[2*a+j] for a in tools for j in (0,1))
+            elif (
+                key == 'wiping_volumes_extruders'
+                and len(parts) == 10
+                and all(v.strip() in ('70', '70.0') for v in parts)
+            ):
+                # Preserve OrcaSlicer's legacy default vector.
+                pass
             elif len(parts) != 1:
-                raise ValueError('unexpected '+key+' size')
+                raise ValueError(f'unexpected {key} size: got {len(parts)}, expected {2*count} or 1')
         elif key == 'filament_self_index' and len(parts) == count:
             value = sep.join(str(i+1) for i in range(len(tools)))
         elif key in STATS or key in PER_FILAMENT or key.startswith('filament_'):
@@ -781,7 +788,7 @@ def compile_manual_swap(lines, initial=None):
 
 
 # Standalone interface. Work on a private copy; publish only after success.
-BRIDGE_MARK = '; kilnbridge v0.1.1'
+BRIDGE_MARK = '; kilnbridge v0.1.2'
 BRIDGE_PREFIX = '; kilnbridge v'
 CONFIG_PATH = Path.home() / '.config/kilnbridge/config.json'
 

@@ -1,4 +1,4 @@
-# KilnBridge 0.1.1
+# KilnBridge 0.1.2
 
 Standalone Python 3 post-processing for OrcaSlicer, FlashForge AD5X / KilnOS RC4. Based on [djvalic/kiln-orca](https://github.com/djvalic/kiln-orca/tree/6874f5467df4f7822720bdfdc0cc23bacf2f19cc) and the earlier local extensions. GPL-3.0. No embedded Orca API or third-party Python dependencies.
 
@@ -46,3 +46,9 @@ Install the included macro config only while idle, if not already installed, by 
 ## 0.1.1 validation
 
 Run `python3 -m unittest test_travel -v` for 20 self-contained tests. The 12 original fixture-based tests also pass locally; they are skipped if the private fixtures are absent. Offline checks on the Leone file (1/1) and Lego Santa file (18/18) preserve every original arc and extrusion command. Physical validation of the new lift patterns remains required. Re-export fresh G-code; do not reprocess a v0.1.0 or v0.1.1 output.
+
+## 0.1.2 changes
+
+- Preserve OrcaSlicer's legacy ten-value `wiping_volumes_extruders` default when its size does not match the logical filament count. Correctly sized vectors are still compacted; other unexpected sizes are rejected with actual and expected lengths. The flush matrix and executable purge moves are unchanged.
+- Eight-filament project compatibility confirmed by successful prints on an AD5X running KilnOS.
+- Run `python3 -m unittest discover -v` for self-contained compaction and travel tests; private integration fixtures remain optional.
