@@ -18,7 +18,7 @@ MARK = "; kiln-orca"
 DEFAULTS = {"printer_url": "", "on_mismatch": "error", "if_offline": "error", "timeout": 5,
             "automatic_tool_mapping": True, "extended_tool_mapping": True,
             "strict_colour_matching": True, "optimize_post_purge_travel": False,
-            "allow_manual_spool_swaps": False}
+            "allow_manual_spool_swaps": False, "mapping_mode": "auto"}
 FAMILY = {"SILK": "PLA", "PLA+": "PLA", "PLA-S": "PLA", "PETG-HF": "PETG"}
 TCMD = re.compile(r"^(\s*T)(\d+)(?=\s|$)", re.I)
 START = re.compile(r"^\s*(?:PRINT_START|START_PRINT)\b", re.I)
@@ -495,7 +495,7 @@ def atomic_write(path, lines):
             os.unlink(temp)
 
 
-def process(path, cfg, ctx=None, query=None):
+def process(path, cfg, ctx=None, query=None, manual_mapping=None):
     query = query or query_printer
     cfg = {**DEFAULTS, **cfg}
     with open(path, 'r', encoding='utf-8', newline='') as f:
@@ -519,7 +519,10 @@ def process(path, cfg, ctx=None, query=None):
         slots, present = query(url, float(cfg.get('timeout') or 3))
     except (OSError, urllib.error.URLError, ValueError, KeyError, LookupError) as e:
         return (not extended and cfg['if_offline'] != 'error', f'printer {url} not reachable or not Kiln OS ({e}), file unchanged')
-    if cfg.get('strict_colour_matching'):
+    if manual_mapping is not None:
+        from kilnbridge_gui import validate_mapping
+        picks = validate_mapping(filaments, slots, present, manual_mapping, extended)
+    elif cfg.get('strict_colour_matching'):
         if present is None or any(not a or b is None for a,b in filaments.values()):
             return False, 'cannot verify loaded slots or filament metadata'
         picks = {}
@@ -808,6 +811,8 @@ def load_settings(path):
             raise ValueError(f'{key} must be true or false')
     if settings['if_offline'] not in ('skip','error') or settings['on_mismatch'] not in ('keep','error'):
         raise ValueError('invalid mismatch/offline setting')
+    if settings['mapping_mode'] not in ('auto', 'interactive', 'always', 'headless'):
+        raise ValueError('mapping_mode must be auto, interactive, always or headless')
     if not 0 < float(settings['timeout']) <= 60:
         raise ValueError('timeout must be >0 and <=60')
     return settings
@@ -836,7 +841,7 @@ def require_macros(url, timeout):
         raise ValueError('manual swap beta macros are missing on the printer')
 
 
-def transform(lines, cfg, snapshot=printer_snapshot, macro_check=require_macros):
+def transform(lines, cfg, snapshot=printer_snapshot, macro_check=require_macros, dialog=None):
     cfg = dict(DEFAULTS, **cfg)
     if any(l.startswith(BRIDGE_PREFIX) for l in lines):
         raise ValueError('already processed by KilnBridge; export fresh G-code')
@@ -862,6 +867,12 @@ def transform(lines, cfg, snapshot=printer_snapshot, macro_check=require_macros)
         if isinstance(e, OSError) and cfg['if_offline']=='skip' and all(t in TOOLS for t in tools):
             return original, f'printer unavailable; unchanged: {e}'
         raise ValueError(f'cannot verify printer: {e}') from e
+    mode = cfg['mapping_mode']
+    if mode not in ('auto', 'interactive', 'always', 'headless'):
+        raise ValueError('invalid mapping_mode')
+    interactive = mode in ('interactive', 'always')
+    if interactive and dialog is None:
+        import kilnbridge_gui as dialog
     if len(tools)>4:
         if not cfg['allow_manual_spool_swaps']:
             raise ValueError('more than four colours on this plate; use --plan or enable experimental swaps')
@@ -874,8 +885,16 @@ def transform(lines, cfg, snapshot=printer_snapshot, macro_check=require_macros)
         if ifs.get('tool_map') != {str(i):i+1 for i in range(4)}:
             raise ValueError('manual beta requires identity mapping (T0-T3 to slots 1-4)')
         macro_check(url,float(cfg['timeout']))
-        initial=initial_from_printer(lines,slots,present)
+        if interactive:
+            initial = dialog.select_initial(lines, slots, present)
+        else:
+            initial = initial_from_printer(lines, slots, present)
+        from kilnbridge_gui import validate_initial
+        if interactive:
+            validate_initial(lines, slots, present, initial)
         out,plan=compile_manual_swap(lines,initial)
+        if interactive:
+            dialog.confirm_plan(format_swap_plan(plan))
         msg=format_swap_plan(plan).replace('MANUAL SWAP PREVIEW — not executable G-code','EXPERIMENTAL MANUAL SWAP PLAN')
         if cfg['optimize_post_purge_travel']:
             msg+='\nTravel optimization skipped for manual-swap beta.'
@@ -884,6 +903,16 @@ def transform(lines, cfg, snapshot=printer_snapshot, macro_check=require_macros)
             p=Path(d)/'job.gcode'
             p.write_text(''.join(lines),encoding='utf-8',newline='')
             ok,msg=process(p,cfg,query=lambda u,t:(slots,present))
+            if mode == 'always' or (mode == 'interactive' and not ok):
+                types = config_list(lines, 'filament_type')
+                colors = config_list(lines, 'filament_colour')
+                filaments = {t: (types[t] if t < len(types) else '',
+                                 parse_color(colors[t]) if t < len(colors) else None)
+                             for t in tools}
+                mapping = dialog.select_mapping(filaments, slots, present,
+                                                any(t not in TOOLS for t in tools))
+                p.write_text(''.join(lines), encoding='utf-8', newline='')
+                ok,msg=process(p,cfg,query=lambda u,t:(slots,present),manual_mapping=mapping)
             if not ok:
                 raise ValueError(msg)
             with p.open(encoding='utf-8',newline='') as f:
@@ -900,6 +929,8 @@ def main(argv=None):
     parser.add_argument('--config',type=Path,default=CONFIG_PATH)
     parser.add_argument('--plan',action='store_true',help='offline manual exchange preview; no changes')
     parser.add_argument('--initial',help='four comma-separated tool numbers, only with --plan')
+    parser.add_argument('--mapping-mode', choices=('auto','interactive','always','headless'),
+                        help='override mapping mode for this invocation')
     parser.add_argument('--dry-run',action='store_true',help='query and transform, but do not write')
     parser.add_argument('--output',type=Path,help='write a new file instead of modifying the input')
     args=parser.parse_args(argv)
@@ -922,6 +953,8 @@ def main(argv=None):
         if args.dry_run and args.output:
             raise ValueError('choose --dry-run or --output')
         cfg=load_settings(args.config)
+        if args.mapping_mode:
+            cfg['mapping_mode'] = args.mapping_mode
         out,msg=transform(lines,cfg)
         if not args.dry_run:
             if args.output:
