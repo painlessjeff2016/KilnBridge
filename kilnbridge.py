@@ -864,7 +864,7 @@ def transform(lines, cfg, snapshot=printer_snapshot, macro_check=require_macros,
     try:
         slots,present,ifs = snapshot(url,float(cfg['timeout']))
     except (OSError, ValueError, KeyError, LookupError) as e:
-        if isinstance(e, OSError) and cfg['if_offline']=='skip' and all(t in TOOLS for t in tools):
+        if isinstance(e, OSError) and cfg['if_offline']=='skip' and cfg['mapping_mode'] in ('auto', 'headless') and all(t in TOOLS for t in tools):
             return original, f'printer unavailable; unchanged: {e}'
         raise ValueError(f'cannot verify printer: {e}') from e
     mode = cfg['mapping_mode']
@@ -889,8 +889,8 @@ def transform(lines, cfg, snapshot=printer_snapshot, macro_check=require_macros,
             initial = dialog.select_initial(lines, slots, present)
         else:
             initial = initial_from_printer(lines, slots, present)
-        from kilnbridge_gui import validate_initial
         if interactive:
+            from kilnbridge_gui import validate_initial
             validate_initial(lines, slots, present, initial)
         out,plan=compile_manual_swap(lines,initial)
         if interactive:
