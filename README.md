@@ -52,3 +52,17 @@ Run `python3 -m unittest test_travel -v` for 20 self-contained tests. The 12 ori
 - Preserve OrcaSlicer's legacy ten-value `wiping_volumes_extruders` default when its size does not match the logical filament count. Correctly sized vectors are still compacted; other unexpected sizes are rejected with actual and expected lengths. The flush matrix and executable purge moves are unchanged.
 - Eight-filament project compatibility confirmed by successful prints on an AD5X running KilnOS.
 - Run `python3 -m unittest discover -v` for self-contained compaction and travel tests; private integration fixtures remain optional.
+
+
+## Interactive mapping (development branch)
+
+Install the optional desktop dependency on Debian with `sudo apt install python3-tk`. Install both `kilnbridge.py` and `kilnbridge_gui.py` in the same directory (e.g. ~/.local/bin). Existing installations default to automatic mode. Add `"mapping_mode": "interactive"` to config.json or use `--mapping-mode interactive` before the G-code path in the Orca post-processing command.
+
+- auto / headless: existing noninteractive behavior.
+- interactive: prompts if normal automatic mapping fails, or for an enabled experimental manual-swap job.
+- always: prompts for every mapped job.
+- Ordinary T0–T3 jobs may explicitly select a different colour of the same registered material. Extended mappings still require exact colours; all selected lanes must be loaded and distinct.
+- Manual swap jobs still require allow_manual_spool_swaps, all existing beta safety checks and printer macros. Initial selections must match the four actual registered spools exactly. The complete schedule is displayed for confirmation before output is written.
+- Cancellation or GUI startup failure exits nonzero and leaves the input unchanged. Interactive modes fail if printer verification fails.
+
+Orca calls post-processing during G-code preparation for export/upload, not necessarily on Slice Plate. Dialog visibility and whether Orca aborts upload on a nonzero script result must be verified on the installed AppImage. Test with export to local disk before Upload and Print. The GUI does not change the printer or install macros. Five-colour hardware operation remains experimental; supervise exchanges and update Spoolman manually.
