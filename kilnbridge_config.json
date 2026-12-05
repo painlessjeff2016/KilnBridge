@@ -7,5 +7,6 @@
   "allow_manual_spool_swaps": false,
   "on_mismatch": "error",
   "if_offline": "error",
-  "timeout": 5
+  "timeout": 5,
+  "mapping_mode": "auto"
 }
