@@ -5,6 +5,7 @@ and the local extended mapping, travel and manual swap beta. GPL-3.0.
 No Orca plugin API. Hardware validation is still required.
 """
 import json
+import math
 import re
 import urllib.error
 import urllib.request
@@ -17,7 +18,7 @@ TOOLS = (0, 1, 2, 3)
 MARK = "; kiln-orca"
 DEFAULTS = {"printer_url": "", "on_mismatch": "error", "if_offline": "error", "timeout": 5,
             "automatic_tool_mapping": True, "extended_tool_mapping": True,
-            "strict_colour_matching": True, "optimize_post_purge_travel": False,
+            "strict_colour_matching": True, "prefer_lowest_remaining_spool": True, "optimize_post_purge_travel": False,
             "allow_manual_spool_swaps": False}
 FAMILY = {"SILK": "PLA", "PLA+": "PLA", "PLA-S": "PLA", "PETG-HF": "PETG"}
 TCMD = re.compile(r"^(\s*T)(\d+)(?=\s|$)", re.I)
@@ -145,6 +146,59 @@ def choose(tools, filaments, slots, present):
         if best is not None:
             result[t] = (best[1], best[2], best[3])
     return result
+
+
+def query_spool_weights(url, timeout, slots, present):
+    """Read verified registered spool weights from KilnOS, not Spoolman."""
+    if present is None:
+        return {}
+    objects = ["spoolman_slots"] + [f"AFC_lane%20lane{s}" for s in SLOTS]
+    try:
+        with urllib.request.urlopen(url.rstrip('/') + '/printer/objects/query?' + '&'.join(objects), timeout=timeout) as r:
+            status = json.load(r)['result']['status']
+        registered = status.get('spoolman_slots', {}).get('slots', {})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+    result = {}
+    for slot in SLOTS:
+        if slot not in present:
+            continue
+        lane = status.get(f'AFC_lane lane{slot}', {})
+        try:
+            spool_id = int(lane['spool_id'])
+            if spool_id <= 0 or spool_id != int(registered.get(str(slot))):
+                continue
+            if lane.get('load') is not True:
+                continue
+            weight = float(lane['weight'])
+            if not math.isfinite(weight) or weight <= 0:
+                continue
+            material = str(lane.get('material') or '').strip().upper()
+            color = parse_color(lane.get('color'))
+            expected_type, expected_color = slots.get(slot, ('', None))
+            if material != expected_type.strip().upper() or color is None or color != expected_color:
+                continue
+            vendor = str(lane.get('spool_vendor') or '').strip().casefold()
+            name = str(lane.get('filament_name') or '').strip().casefold()
+            if not vendor or not name:
+                continue
+            result[slot] = {'weight': weight, 'spool_id': spool_id,
+                            'identity': (material, color, vendor, name)}
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return result
+
+
+def prefer_spool(tool, matches, weights):
+    """Prefer the lowest positive remaining weight among verified identical spools."""
+    original = tool + 1 if tool + 1 in matches else matches[0]
+    if len(matches) < 2 or not all(slot in weights for slot in matches):
+        return original
+    if len({weights[s]['identity'] for s in matches}) != 1:
+        return original
+    if len({weights[s]['spool_id'] for s in matches}) != len(matches):
+        return original
+    return min(matches, key=lambda s: (weights[s]['weight'], s != tool + 1, s))
 
 
 def query_printer(url, timeout):
@@ -522,6 +576,9 @@ def process(path, cfg, ctx=None, query=None):
     if cfg.get('strict_colour_matching'):
         if present is None or any(not a or b is None for a,b in filaments.values()):
             return False, 'cannot verify loaded slots or filament metadata'
+        weights = {}
+        if cfg.get('prefer_lowest_remaining_spool', True) and query is query_printer:
+            weights = query_spool_weights(url, float(cfg.get('timeout') or 3), slots, present)
         picks = {}
         for t, (kind, color) in filaments.items():
             matches = [slot for slot in sorted(present) if slot in SLOTS
@@ -529,7 +586,12 @@ def process(path, cfg, ctx=None, query=None):
                        and slots.get(slot, ('',None))[1] == color]
             if not matches:
                 return False, f'T{t} {describe(kind,color)} has no exact loaded match'
-            slot = t+1 if t+1 in matches else matches[0]
+            slot = prefer_spool(t, matches, weights)
+            if weights:
+                occupied = {v[0] for v in picks.values()}
+                available = [m for m in matches if m not in occupied]
+                if slot in occupied and available:
+                    slot = prefer_spool(t, available, weights)
             picks[t] = (slot, 0, 0.)
         if len({v[0] for v in picks.values()}) != len(tools):
             return False, 'multiple tools select the same slot; use distinct registered spools'
